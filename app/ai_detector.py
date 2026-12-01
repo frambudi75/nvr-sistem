@@ -98,8 +98,11 @@ class AIDetector:
             except Exception as e:
                 logger.error(f"[{self.camera_name}] AI Processing error: {e}")
                 
-            # Sleep a bit to keep CPU usage absolutely minimal (1 frame analyzed per 2 seconds)
-            time.sleep(2)
+            # Sleep dynamically based on Auto-Optimize load guard (2s normal, 8s eco)
+            sleep_sec = 2
+            if self.nvr_manager and hasattr(self.nvr_manager, "auto_optimize_state"):
+                sleep_sec = self.nvr_manager.auto_optimize_state.get("ai_interval_sec", 2)
+            time.sleep(sleep_sec)
             
         cap.release()
 

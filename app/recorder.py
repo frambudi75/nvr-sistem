@@ -19,6 +19,7 @@ class Recorder:
         self.segment_time = segment_time
         self.process = None
         self.log_file = None
+        self.started_at = 0.0
 
     def _cleanup_process(self):
         """Safely reap any old/zombie FFmpeg process and close log handles."""
@@ -93,6 +94,7 @@ class Recorder:
                 stdout=subprocess.PIPE,
                 stderr=self.log_file
             )
+            self.started_at = time.time()
             logger.info(f"[{self.camera_name}] FFmpeg process started with PID {self.process.pid}")
         except Exception as e:
             logger.error(f"[{self.camera_name}] Failed to start FFmpeg: {e}")
@@ -127,7 +129,7 @@ class Recorder:
             logger.info(f"[{self.camera_name}] Recording stopped.")
 
     def check_health(self):
-        """Check if the ffmpeg process is still running."""
+        """Check if the ffmpeg process is still running and actively writing video."""
         if self.process is None:
             return False
         
@@ -137,4 +139,21 @@ class Recorder:
             # Reap zombie via wait() and cleanup handles
             self._cleanup_process()
             return False
+
+        if self.started_at > 0 and (time.time() - self.started_at) > 60:
+            try:
+                latest_mtime = 0.0
+                with os.scandir(self.cam_storage_path) as it:
+                    for entry in it:
+                        if entry.name.endswith(".mp4") and entry.is_file():
+                            mtime = entry.stat().st_mtime
+                            if mtime > latest_mtime:
+                                latest_mtime = mtime
+                if latest_mtime == 0.0 or (time.time() - latest_mtime) > 90:
+                    logger.warning(f"[{self.camera_name}] FFmpeg stream appears stalled (no .mp4 update >90s). Restarting...")
+                    self._cleanup_process()
+                    return False
+            except Exception as e:
+                logger.warning(f"[{self.camera_name}] Healthcheck scan error: {e}")
+
         return True

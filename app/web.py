@@ -343,9 +343,31 @@ def get_sysinfo():
             "free_gb": round(free / (1024**3), 2),
             "percent_used": round((used / total) * 100, 1) if total > 0 else 0,
             "cpu_percent": cpu,
-            "ram_percent": ram
+            "ram_percent": ram,
+            "auto_optimize": getattr(nvr_manager, "auto_optimize_state", {})
         })
     except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/api/system/optimize", methods=["GET", "POST"])
+@login_required
+def system_optimize():
+    if request.method == "GET":
+        return jsonify(getattr(nvr_manager, "auto_optimize_state", {})), 200
+    if session.get("role") != "admin":
+        return jsonify({"status": "error", "message": "Admin privileges required"}), 403
+    try:
+        reaped = reap_idle_streams(force_snapshot_clear=True)
+        result = nvr_manager.run_auto_optimize_cycle(force_cleanup=True)
+        substreams_found = nvr_manager.auto_probe_substreams(force=True)
+        return jsonify({
+            "status": "success",
+            "reaped_streams": reaped,
+            "substreams_found": substreams_found,
+            "result": result
+        }), 200
+    except Exception as e:
+        logger.error(f"Error running system optimize: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route("/api/system/restart", methods=["POST"])
@@ -507,6 +529,9 @@ class MjpegBroadcaster:
                     pass
 
     def _reader_loop(self):
+        opt_state = getattr(nvr_manager, "auto_optimize_state", {}) if nvr_manager else {}
+        target_width = int(opt_state.get("mjpeg_width", 640))
+        target_fps = int(opt_state.get("mjpeg_fps", 10))
         command = [
             "ffmpeg",
             "-rtsp_transport", "tcp",
@@ -514,8 +539,8 @@ class MjpegBroadcaster:
             "-fflags", "nobuffer",
             "-flags", "low_delay",
             "-i", self.rtsp_url,
-            "-vf", "scale=640:-2",
-            "-r", "10",
+            "-vf", f"scale={target_width}:-2",
+            "-r", str(target_fps),
             "-f", "image2pipe",
             "-vcodec", "mjpeg",
             "-q:v", "5",
@@ -823,29 +848,43 @@ def _stop_hls_session(cam_id):
         shutil.rmtree(hls_dir, ignore_errors=True)
     return True
 
+def reap_idle_streams(force_snapshot_clear=False):
+    """Terminates idle or dead HLS and MJPEG FFmpeg processes and trims stale snapshot cache."""
+    now = time.time()
+    reaped = 0
+    with hls_lock:
+        stale_ids = []
+        for cam_id, sess in list(hls_sessions.items()):
+            proc = sess.get("process")
+            if proc is None or proc.poll() is not None or (now - sess.get("last_active", 0) > 45):
+                stale_ids.append(cam_id)
+        for cam_id in stale_ids:
+            logger.info(f"Reaping idle/dead HLS session for camera {cam_id}")
+            if _stop_hls_session(cam_id):
+                reaped += 1
+
+    to_stop = []
+    with mjpeg_lock:
+        for cam_id, b in list(mjpeg_broadcasters.items()):
+            if not b.running or (b.subscribers <= 0 and (now - b.last_sub_ts) > 12):
+                to_stop.append(mjpeg_broadcasters.pop(cam_id))
+    for b in to_stop:
+        logger.info(f"Reaping idle/dead MJPEG broadcaster for camera {b.cam_id}")
+        b.stop()
+        reaped += 1
+
+    if force_snapshot_clear:
+        for cid in list(snapshot_cache.keys()):
+            if now - snapshot_cache[cid][0] > 30:
+                snapshot_cache.pop(cid, None)
+
+    return reaped
+
 def _hls_reaper_loop():
     """Periodically terminates idle or dead HLS and MJPEG FFmpeg processes."""
     while True:
         time.sleep(15)
-        now = time.time()
-        with hls_lock:
-            stale_ids = []
-            for cam_id, sess in list(hls_sessions.items()):
-                proc = sess.get("process")
-                if proc is None or proc.poll() is not None or (now - sess.get("last_active", 0) > 45):
-                    stale_ids.append(cam_id)
-            for cam_id in stale_ids:
-                logger.info(f"Reaping idle/dead HLS session for camera {cam_id}")
-                _stop_hls_session(cam_id)
-
-        to_stop = []
-        with mjpeg_lock:
-            for cam_id, b in list(mjpeg_broadcasters.items()):
-                if not b.running or (b.subscribers <= 0 and (now - b.last_sub_ts) > 12):
-                    to_stop.append(mjpeg_broadcasters.pop(cam_id))
-        for b in to_stop:
-            logger.info(f"Reaping idle/dead MJPEG broadcaster for camera {b.cam_id}")
-            b.stop()
+        reap_idle_streams()
 
 def get_or_start_hls_stream(cam_id, rtsp_url):
     with hls_lock:

@@ -1,12 +1,18 @@
+import gc
+import glob
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import threading
+import urllib.parse
 from datetime import datetime, timedelta
+import psutil
 from recorder import Recorder
 from cleanup import Cleaner
 from web import start_web_server
@@ -38,6 +44,21 @@ class NVRManager:
         self.ai_detectors = {} # dict of camera_id -> AIDetector
         self.camera_states = {} # dict of camera_id -> state ("online" or "offline")
         self.camera_fail_count = {} # dict of camera_id -> consecutive fail counts
+        self.camera_next_retry = {} # dict of camera_id -> next retry epoch timestamp
+        self._probed_substreams = set()
+        self._last_temp_cleanup = 0.0
+        self.auto_optimize_state = {
+            "enabled": True,
+            "mode": "normal",
+            "cpu_percent": 0.0,
+            "ram_percent": 0.0,
+            "ai_interval_sec": 2,
+            "mjpeg_fps": 10,
+            "mjpeg_width": 640,
+            "last_optimized_at": None,
+            "last_summary": "Ready",
+            "auto_substreams_found": 0
+        }
         self.storage_path = "/recordings"
         self.segment_time = 900
         self.cleaner = None
@@ -187,6 +208,7 @@ class NVRManager:
         # but it will pick it up eventually or we can recreate the cleaner.
 
     def monitor_health(self):
+        now = time.time()
         for cam_id, recorder in self.recorders.items():
             is_healthy = recorder.check_health()
             prev_state = self.camera_states.get(cam_id, "online")
@@ -202,17 +224,148 @@ class NVRManager:
                     msg = f"⚠️ <b>[NVR Alert]</b> <b>{recorder.camera_name}</b> ({cam_id}) terputus/offline! Mencoba menghubungkan kembali..."
                     logger.warning(msg)
                     send_notification(self.config, msg)
-                
+
+                if fails > 3 and now < self.camera_next_retry.get(cam_id, 0):
+                    continue
+
                 logger.warning(f"Camera {recorder.camera_name} down. Restarting (Fail count: {fails})...")
                 recorder.start()
+                if fails <= 3:
+                    self.camera_next_retry[cam_id] = 0
+                else:
+                    delay = min(60, 10 * (2 ** min(fails - 3, 3)))
+                    self.camera_next_retry[cam_id] = now + delay
             else:
                 self.camera_fail_count[cam_id] = 0
+                self.camera_next_retry.pop(cam_id, None)
                 if prev_state == "offline":
                     # State changed back to online
                     self.camera_states[cam_id] = "online"
                     msg = f"✅ <b>[NVR Alert]</b> <b>{recorder.camera_name}</b> ({cam_id}) terhubung kembali (online)."
                     logger.info(msg)
                     send_notification(self.config, msg)
+
+    def run_auto_optimize_cycle(self, force_cleanup=False):
+        opt_cfg = self.config.get("auto_optimize", {})
+        enabled = opt_cfg.get("enabled", True)
+        cpu_high = float(opt_cfg.get("cpu_high", 80))
+        ram_high = float(opt_cfg.get("ram_high", 85))
+
+        cpu = psutil.cpu_percent(interval=None)
+        ram = psutil.virtual_memory().percent
+        prev_mode = self.auto_optimize_state.get("mode", "normal")
+
+        if not enabled:
+            mode = "normal"
+        elif cpu >= cpu_high or ram >= ram_high:
+            mode = "eco"
+        elif prev_mode == "eco" and (cpu > max(40, cpu_high - 20) or ram > max(50, ram_high - 15)):
+            mode = "eco"
+        else:
+            mode = "normal"
+
+        if mode != prev_mode:
+            logger.info(f"Auto-Optimize switched mode: {prev_mode} -> {mode} (CPU={cpu}%, RAM={ram}%)")
+
+        self.auto_optimize_state.update({
+            "enabled": enabled,
+            "mode": mode,
+            "cpu_percent": cpu,
+            "ram_percent": ram,
+            "mjpeg_fps": 5 if mode == "eco" else 10,
+            "mjpeg_width": 480 if mode == "eco" else 640,
+            "ai_interval_sec": 8 if mode == "eco" else 2
+        })
+
+        cleaned_files = 0
+        freed_bytes = 0
+        now = time.time()
+        if force_cleanup or (now - self._last_temp_cleanup) > 300:
+            temp_dir = tempfile.gettempdir()
+            for pattern in ("clip_*.mp4", "concat_*.txt"):
+                for fpath in glob.glob(os.path.join(temp_dir, pattern)):
+                    try:
+                        if force_cleanup or (now - os.path.getmtime(fpath)) > 600:
+                            freed_bytes += os.path.getsize(fpath)
+                            os.remove(fpath)
+                            cleaned_files += 1
+                    except Exception:
+                        pass
+            gc.collect()
+            self._last_temp_cleanup = now
+            ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            freed_kb = round(freed_bytes / 1024, 1)
+            self.auto_optimize_state["last_optimized_at"] = ts_str
+            self.auto_optimize_state["last_summary"] = (
+                f"Mode {mode.upper()} | Temp dibersihkan: {cleaned_files} file ({freed_kb} KB)"
+            )
+
+        return {
+            "mode": mode,
+            "cpu_percent": cpu,
+            "ram_percent": ram,
+            "cleaned_temp_files": cleaned_files,
+            "freed_kb": round(freed_bytes / 1024, 1),
+            "last_optimized_at": self.auto_optimize_state["last_optimized_at"]
+        }
+
+    def auto_probe_substreams(self, force=False):
+        opt_cfg = self.config.get("auto_optimize", {})
+        if not opt_cfg.get("enabled", True) or not opt_cfg.get("auto_substream", True):
+            return 0
+
+        found = 0
+        for cam in self.config.get("cameras", []):
+            cid = cam.get("id")
+            if not cid or not cam.get("enabled", True) or cam.get("substream_url"):
+                continue
+            brand = cam.get("brand", "")
+            if brand not in ("hikvision", "dahua", "tapo", "generic"):
+                continue
+            if not force and cid in self._probed_substreams:
+                continue
+            self._probed_substreams.add(cid)
+
+            ip = cam.get("ip")
+            user = cam.get("username")
+            password = cam.get("password")
+            port = cam.get("port") or "554"
+            if not ip or not user or not password:
+                continue
+
+            auth = f"{user}:{urllib.parse.quote(str(password), safe='')}"
+            if brand == "hikvision":
+                sub_url = f"rtsp://{auth}@{ip}:{port}/Streaming/Channels/102"
+            elif brand == "dahua":
+                sub_url = f"rtsp://{auth}@{ip}:{port}/cam/realmonitor?channel=1&subtype=1"
+            else:
+                sub_url = f"rtsp://{auth}@{ip}:{port}/stream2"
+
+            cmd = [
+                "ffprobe",
+                "-rtsp_transport", "tcp",
+                "-timeout", "4000000",
+                "-analyzeduration", "1000000",
+                "-probesize", "500000",
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_name",
+                "-of", "csv=p=0",
+                "-i", sub_url
+            ]
+            try:
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6)
+                if proc.returncode == 0 and proc.stdout.decode("utf-8", errors="ignore").strip():
+                    cam["substream_url"] = sub_url
+                    found += 1
+                    logger.info(f"Auto-detected working sub-stream for {cam.get('name', cid)} ({brand})")
+            except Exception as e:
+                logger.debug(f"Sub-stream probe skipped/failed for {cid}: {e}")
+
+        if found > 0:
+            self.save_config()
+            self.auto_optimize_state["auto_substreams_found"] += found
+        return found
 
     def build_daily_digest_message(self):
         cameras = self.config.get("cameras", [])
@@ -400,6 +553,23 @@ def daily_digest_worker(nvr_manager, interval=60):
         time.sleep(interval)
 
 
+def auto_optimize_worker(nvr_manager, interval=15):
+    """Monitors CPU/RAM load, probes sub-streams once after boot, and cleans temp artifacts."""
+    psutil.cpu_percent(interval=None)
+    time.sleep(20)
+    try:
+        nvr_manager.auto_probe_substreams()
+    except Exception as e:
+        logger.error(f"Error in initial sub-stream probe: {e}")
+
+    while True:
+        try:
+            nvr_manager.run_auto_optimize_cycle()
+        except Exception as e:
+            logger.error(f"Error in auto-optimize worker: {e}")
+        time.sleep(interval)
+
+
 def main():
     logger.info("Starting NVR Engine...")
     
@@ -420,6 +590,10 @@ def main():
     # Start daily health digest thread (checks every 60s)
     digest_thread = threading.Thread(target=daily_digest_worker, args=(nvr, 60), daemon=True)
     digest_thread.start()
+
+    # Start auto-optimize worker thread (checks every 15s)
+    optimize_thread = threading.Thread(target=auto_optimize_worker, args=(nvr, 15), daemon=True)
+    optimize_thread.start()
 
     # Start Web Server in a daemon thread
     web_thread = threading.Thread(target=start_web_server, args=(nvr, 5000), daemon=True)

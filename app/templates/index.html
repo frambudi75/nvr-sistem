@@ -1092,7 +1092,7 @@
                         NVR Dashboard
                         <span class="version-badge">v1.5.0</span>
                     </h1>
-                    <div class="status-dot-pulse">Engine Active &bull; Storage Connected</div>
+                    <div class="status-dot-pulse" id="engineStatusText">Engine Active &bull; Storage Connected</div>
                 </div>
             </div>
             <div class="header-actions">
@@ -1228,6 +1228,36 @@
                     </div>
                 </div>
                 <button onclick="saveGlobalSettings()" style="margin-top: 1rem;">Save Global Settings</button>
+            </div>
+
+            <div class="card">
+                <h2 style="margin-top: 0; font-size: 1.2rem;">Auto-Optimize &amp; Self-Healing</h2>
+                <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.2rem;">Otomatis menyesuaikan beban Live View &amp; AI saat CPU/RAM tinggi, mendeteksi sub-stream kamera, dan membersihkan file sementara tanpa mengganggu rekaman utama.</p>
+                <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem; margin-top: 1rem;">
+                    <input type="checkbox" id="optEnabled" style="width: auto;" checked>
+                    <label style="margin: 0; cursor: pointer;" for="optEnabled">Enable Auto-Optimize (Adaptive Stream &amp; Load Guard)</label>
+                </div>
+                <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 1rem;">
+                    <input type="checkbox" id="optAutoSubstream" style="width: auto;" checked>
+                    <label style="margin: 0; cursor: pointer;" for="optAutoSubstream">Auto-Detect Camera Sub-Stream (Hikvision / Dahua / Tapo)</label>
+                </div>
+                <div class="grid-2">
+                    <div class="form-group">
+                        <label>CPU Eco Threshold (%)</label>
+                        <input type="number" id="optCpuHigh" value="80" min="40" max="98">
+                    </div>
+                    <div class="form-group">
+                        <label>RAM Eco Threshold (%)</label>
+                        <input type="number" id="optRamHigh" value="85" min="50" max="98">
+                    </div>
+                </div>
+                <div id="optStatusBox" style="background: rgba(0,0,0,0.3); padding: 0.75rem 1rem; border-radius: 6px; font-size: 0.85rem; color: var(--text-muted); margin-top: 0.5rem;">
+                    Mode: <span id="optModeText" style="color: var(--text-main); font-weight: 600;">Normal</span> | Last Cleanup: <span id="optLastRun" style="color: var(--text-main);">-</span>
+                </div>
+                <div class="actions" style="justify-content: flex-start; margin-top: 1.25rem; gap: 1rem; flex-wrap: wrap;">
+                    <button onclick="saveAutoOptimizeSettings()">Save Auto-Optimize</button>
+                    <button class="secondary" onclick="triggerOptimizeNow()" id="btnOptimizeNow">Optimize Now</button>
+                </div>
             </div>
 
             <div class="card">
@@ -1971,6 +2001,24 @@
                     document.getElementById('cpuText').innerText = sys.cpu_percent + "%";
                     document.getElementById('ramText').innerText = sys.ram_percent + "%";
 
+                    if (sys.auto_optimize) {
+                        const opt = sys.auto_optimize;
+                        const modeLabel = opt.enabled === false ? 'OFF' : (opt.mode === 'eco' ? 'Eco Mode' : 'Normal');
+                        const statusEl = document.getElementById('engineStatusText');
+                        if (statusEl) {
+                            statusEl.textContent = `Engine Active \u2022 Storage Connected \u2022 Auto-Optimize: ${modeLabel}`;
+                        }
+                        const optModeEl = document.getElementById('optModeText');
+                        if (optModeEl) {
+                            optModeEl.textContent = modeLabel;
+                            optModeEl.style.color = opt.mode === 'eco' ? '#f59e0b' : '#10b981';
+                        }
+                        const optRunEl = document.getElementById('optLastRun');
+                        if (optRunEl) {
+                            optRunEl.textContent = opt.last_optimized_at || '-';
+                        }
+                    }
+
                     // Update Chart Data
                     if (hardwareChart) {
                         const now = new Date();
@@ -2019,8 +2067,14 @@
             const dc = notif.discord || {};
             const smart = currentConfig.smart_cleanup || {};
             const digest = currentConfig.daily_digest || {};
+            const optCfg = currentConfig.auto_optimize || {};
             const backup = currentConfig.backup || {};
             const bkpTg = backup.telegram || {};
+
+            setCheckedIfInactive('optEnabled', optCfg.enabled !== false);
+            setCheckedIfInactive('optAutoSubstream', optCfg.auto_substream !== false);
+            setIfInactive('optCpuHigh', optCfg.cpu_high !== undefined ? optCfg.cpu_high : 80);
+            setIfInactive('optRamHigh', optCfg.ram_high !== undefined ? optCfg.ram_high : 85);
 
             setCheckedIfInactive('notifTgEnabled', !!tg.enabled);
             setIfInactive('notifTgToken', tg.bot_token || '');
@@ -2888,6 +2942,44 @@
             currentConfig.retention_days = parseInt(document.getElementById('retentionDays').value);
             saveConfigToServer();
             alert("Global settings saved.");
+        }
+
+        async function saveAutoOptimizeSettings() {
+            currentConfig.auto_optimize = {
+                enabled: document.getElementById('optEnabled').checked,
+                auto_substream: document.getElementById('optAutoSubstream').checked,
+                cpu_high: parseInt(document.getElementById('optCpuHigh').value) || 80,
+                ram_high: parseInt(document.getElementById('optRamHigh').value) || 85
+            };
+            await saveConfigToServer();
+            alert("Auto-Optimize settings saved.");
+        }
+
+        async function triggerOptimizeNow() {
+            const btn = document.getElementById('btnOptimizeNow');
+            const orig = btn.innerText;
+            btn.innerText = "Optimizing..."; btn.disabled = true;
+            try {
+                const res = await fetch('/api/system/optimize', { method: 'POST' });
+                const data = await res.json();
+                if (res.ok) {
+                    const r = data.result || {};
+                    alert(
+                        `Optimize selesai!\n\n` +
+                        `Mode: ${(r.mode || 'normal').toUpperCase()} (CPU ${r.cpu_percent || 0}% | RAM ${r.ram_percent || 0}%)\n` +
+                        `Stream idle dihentikan: ${data.reaped_streams || 0}\n` +
+                        `File temp dibersihkan: ${r.cleaned_temp_files || 0} (${r.freed_kb || 0} KB)\n` +
+                        `Sub-stream otomatis terdeteksi: ${data.substreams_found || 0}`
+                    );
+                    fetchData();
+                } else {
+                    alert("Gagal optimize: " + (data.message || "Unknown error"));
+                }
+            } catch (e) {
+                alert("Request failed: " + e.message);
+            } finally {
+                btn.innerText = orig; btn.disabled = false;
+            }
         }
 
         async function saveNotificationSettings() {
