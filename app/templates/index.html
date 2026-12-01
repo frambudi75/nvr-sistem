@@ -3714,6 +3714,14 @@
             }
         });
 
+        function formatStorageSize(gbVal) {
+            const gb = Number(gbVal) || 0;
+            if (gb < 1) {
+                return `${Math.round(gb * 1024)} MB`;
+            }
+            return `${gb.toFixed(2).replace('.', ',')} GB`;
+        }
+
         async function fetchStorageAnalytics() {
             const canvas = document.getElementById('storageAnalyticsChart');
             if (!canvas) return;
@@ -3763,8 +3771,11 @@
                                 tooltip: {
                                     callbacks: {
                                         label: function(context) {
-                                            const val = context.raw;
-                                            return ` ${context.label}: ${val.toFixed(3)} GB`;
+                                            const val = Number(context.raw) || 0;
+                                            if (val >= 1) {
+                                                return ` ${context.label}: ${formatStorageSize(val)} (${Math.round(val * 1024).toLocaleString('id-ID')} MB)`;
+                                            }
+                                            return ` ${context.label}: ${formatStorageSize(val)}`;
                                         }
                                     }
                                 }
@@ -3778,7 +3789,7 @@
                                 ctx.restore();
                                 
                                 const total = chart.data.datasets[0].data.reduce((a, b) => a + b, 0);
-                                const totalText = total.toFixed(3) + " GB";
+                                const totalText = formatStorageSize(total);
                                 
                                 ctx.font = "600 12px Inter";
                                 ctx.textBaseline = "middle";
