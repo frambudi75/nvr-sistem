@@ -2474,14 +2474,20 @@
                 }
                 listEl.innerHTML = '';
                 
-                activeRecordingsData.forEach(dateGroup => {
+                let firstItem = null;
+                activeRecordingsData.forEach((dateGroup, idx) => {
                     const item = document.createElement('div');
                     item.className = 'time-item';
                     const fileCount = (dateGroup.files && dateGroup.files.length) ? dateGroup.files.length : 0;
                     item.innerHTML = `<span>📅 ${dateGroup.date}</span> <span style="font-size:0.75rem;opacity:0.75;background:rgba(255,255,255,0.08);padding:1px 6px;border-radius:10px;">${fileCount} segmen</span>`;
                     item.onclick = () => selectPlaybackDate(dateGroup.date, item);
                     listEl.appendChild(item);
+                    if (idx === 0) firstItem = item;
                 });
+
+                if (activeRecordingsData.length > 0 && firstItem) {
+                    selectPlaybackDate(activeRecordingsData[0].date, firstItem);
+                }
             } catch (e) {
                 listEl.innerHTML = '<p style="color: var(--danger);">Failed to load recordings.</p>';
             }
@@ -2669,7 +2675,22 @@
             }
         }
 
-        function playFileAtIndex(index, offsetSeconds) {
+        function syncPlaybackTimeDisplay(absoluteSeconds) {
+            const percent = (absoluteSeconds / 86400) * 100;
+            const handle = document.getElementById('timelineHandle');
+            if (handle) {
+                handle.style.left = `${Math.min(100, Math.max(0, percent))}%`;
+            }
+            const clockEl = document.getElementById('playbackRealtimeClock');
+            if (clockEl) {
+                const hrs = Math.floor(absoluteSeconds / 3600);
+                const mins = Math.floor((absoluteSeconds % 3600) / 60);
+                const secs = Math.floor(absoluteSeconds % 60);
+                clockEl.innerText = `🕒 ${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+            }
+        }
+
+        function playFileAtIndex(index, offsetSeconds, skippedCount = 0) {
             if (index < 0 || index >= selectedDateFiles.length) return;
             
             activePlayingFileIndex = index;
@@ -2678,6 +2699,17 @@
             
             document.getElementById('noVideoMsg').style.display = 'none';
             document.getElementById('videoErrorOverlay').style.display = 'none';
+            syncPlaybackTimeDisplay(file.startSeconds + (offsetSeconds || 0));
+
+            const handleSegmentFailure = (errStr) => {
+                if (index + 1 < selectedDateFiles.length && skippedCount < 10) {
+                    console.warn("Skipping unplayable segment", file.filename, errStr);
+                    playFileAtIndex(index + 1, 0, skippedCount + 1);
+                    return;
+                }
+                document.getElementById('videoErrorText').innerHTML = `<strong>${file.time} Segment</strong><br>${errStr}`;
+                document.getElementById('videoErrorOverlay').style.display = 'flex';
+            };
             
             // Reset transcoding flag
             vid._isTranscoding = false;
@@ -2708,9 +2740,7 @@
                     // Small delay to let spinner render, then switch source
                     setTimeout(() => {
                         vid.onerror = () => {
-                            // Even transcoded version failed — show final error
-                            document.getElementById('videoErrorText').innerHTML = `<strong>${file.time} Segment</strong><br>Transcode gagal. File mungkin rusak atau kosong.`;
-                            document.getElementById('videoErrorOverlay').style.display = 'flex';
+                            handleSegmentFailure("Transcode gagal. File mungkin rusak atau kosong.");
                         };
                         vid.onloadedmetadata = () => {
                             document.getElementById('videoErrorOverlay').style.display = 'none';
@@ -2736,8 +2766,7 @@
                         case 4: errStr = "Transcode gagal"; break;
                     }
                 }
-                document.getElementById('videoErrorText').innerHTML = `<strong>${file.time} Segment</strong><br>${errStr}`;
-                document.getElementById('videoErrorOverlay').style.display = 'flex';
+                handleSegmentFailure(errStr);
             };
         }
 
@@ -3620,22 +3649,7 @@
                 
                 const currentFile = selectedDateFiles[activePlayingFileIndex];
                 const absoluteSeconds = currentFile.startSeconds + vid.currentTime;
-                
-                const totalDaySeconds = 86400;
-                const percent = (absoluteSeconds / totalDaySeconds) * 100;
-                
-                const handle = document.getElementById('timelineHandle');
-                if (handle) {
-                    handle.style.left = `${Math.min(100, Math.max(0, percent))}%`;
-                }
-
-                const clockEl = document.getElementById('playbackRealtimeClock');
-                if (clockEl) {
-                    const hrs = Math.floor(absoluteSeconds / 3600);
-                    const mins = Math.floor((absoluteSeconds % 3600) / 60);
-                    const secs = Math.floor(absoluteSeconds % 60);
-                    clockEl.innerText = `🕒 ${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
-                }
+                syncPlaybackTimeDisplay(absoluteSeconds);
             });
 
             playbackVideo.addEventListener('play', () => {
