@@ -333,7 +333,7 @@ def health_check():
 def get_sysinfo():
     try:
         total, used, free = shutil.disk_usage(nvr_manager.storage_path)
-        cpu = psutil.cpu_percent(interval=0.5)
+        cpu = psutil.cpu_percent(interval=None)
         ram = psutil.virtual_memory().percent
         
         return jsonify({
@@ -463,46 +463,150 @@ def test_notifications_route():
         logger.error(f"Error testing notification: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
-def generate_mjpeg_stream(rtsp_url):
-    command = [
-        "ffmpeg",
-        "-rtsp_transport", "tcp",
-        "-timeout", "5000000",
-        "-i", rtsp_url,
-        "-vf", "scale=640:-2", 
-        "-r", "10",
-        "-f", "image2pipe",
-        "-vcodec", "mjpeg",
-        "-q:v", "5",
-        "-"
-    ]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    buffer = b""
-    try:
-        while True:
-            chunk = process.stdout.read(8192)
-            if not chunk:
-                break
-            buffer += chunk
-            while True:
-                start = buffer.find(b'\xff\xd8')
-                if start == -1:
-                    buffer = buffer[-1:] if buffer.endswith(b'\xff') else b""
-                    break
-                end = buffer.find(b'\xff\xd9', start + 2)
-                if end == -1:
-                    buffer = buffer[start:]
-                    break
-                frame = buffer[start:end+2]
-                buffer = buffer[end+2:]
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-    finally:
+mjpeg_broadcasters = {}
+mjpeg_lock = threading.Lock()
+snapshot_cache = {}
+
+class MjpegBroadcaster:
+    """Shares a single FFmpeg MJPEG reader across all concurrent viewers for one camera."""
+    def __init__(self, cam_id, rtsp_url):
+        self.cam_id = cam_id
+        self.rtsp_url = rtsp_url
+        self.process = None
+        self.thread = None
+        self.cond = threading.Condition()
+        self.frame = None
+        self.frame_seq = 0
+        self.frame_ts = 0.0
+        self.subscribers = 0
+        self.last_sub_ts = time.time()
+        self.running = False
+
+    def start(self):
+        with self.cond:
+            if self.running:
+                return
+            self.running = True
+            self.thread = threading.Thread(target=self._reader_loop, daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        with self.cond:
+            self.running = False
+            proc = self.process
+            self.cond.notify_all()
+        if proc:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+
+    def _reader_loop(self):
+        command = [
+            "ffmpeg",
+            "-rtsp_transport", "tcp",
+            "-timeout", "5000000",
+            "-fflags", "nobuffer",
+            "-flags", "low_delay",
+            "-i", self.rtsp_url,
+            "-vf", "scale=640:-2",
+            "-r", "10",
+            "-f", "image2pipe",
+            "-vcodec", "mjpeg",
+            "-q:v", "5",
+            "-"
+        ]
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with self.cond:
+            self.process = proc
+        buffer = b""
         try:
-            process.kill()
-            process.wait()
-        except Exception:
-            pass
+            while self.running:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    start = buffer.find(b'\xff\xd8')
+                    if start == -1:
+                        buffer = buffer[-1:] if buffer.endswith(b'\xff') else b""
+                        break
+                    end = buffer.find(b'\xff\xd9', start + 2)
+                    if end == -1:
+                        buffer = buffer[start:]
+                        break
+                    frame = buffer[start:end + 2]
+                    buffer = buffer[end + 2:]
+                    now_ts = time.time()
+                    with self.cond:
+                        self.frame = frame
+                        self.frame_seq += 1
+                        self.frame_ts = now_ts
+                        self.cond.notify_all()
+                    snapshot_cache[self.cam_id] = (now_ts, frame)
+
+                if self.subscribers <= 0 and (time.time() - self.last_sub_ts) > 10:
+                    break
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            with self.cond:
+                self.running = False
+                self.process = None
+                self.cond.notify_all()
+
+    def subscribe(self):
+        with self.cond:
+            self.subscribers += 1
+            self.last_sub_ts = time.time()
+        self.start()
+        last_seq = 0
+        try:
+            while True:
+                with self.cond:
+                    if self.frame_seq == last_seq:
+                        self.cond.wait(timeout=5.0)
+                    if self.frame_seq == last_seq:
+                        if not self.running:
+                            break
+                        continue
+                    frame = self.frame
+                    last_seq = self.frame_seq
+                if frame:
+                    yield (b'--frame\r\n'
+                           b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+        finally:
+            with self.cond:
+                self.subscribers = max(0, self.subscribers - 1)
+                self.last_sub_ts = time.time()
+
+def get_mjpeg_broadcaster(cam_id, rtsp_url):
+    stale = None
+    with mjpeg_lock:
+        b = mjpeg_broadcasters.get(cam_id)
+        if b and b.rtsp_url != rtsp_url:
+            stale = mjpeg_broadcasters.pop(cam_id)
+            b = None
+        if not b:
+            b = MjpegBroadcaster(cam_id, rtsp_url)
+            mjpeg_broadcasters[cam_id] = b
+    if stale:
+        stale.stop()
+    return b
 
 @app.route("/api/ptz/<cam_id>/<direction>", methods=["POST"])
 @login_required
@@ -581,9 +685,8 @@ def stream_camera(cam_id):
     if not rtsp_url:
         return "RTSP URL missing", 404
         
-    return Response(generate_mjpeg_stream(rtsp_url), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-snapshot_cache = {}
+    broadcaster = get_mjpeg_broadcaster(cam_id, rtsp_url)
+    return Response(broadcaster.subscribe(), mimetype='multipart/x-mixed-replace; boundary=frame')
 
 @app.route("/api/snapshot/<cam_id>")
 @login_required
@@ -607,6 +710,12 @@ def get_camera_snapshot(cam_id):
         return Response(data, mimetype="image/jpeg", headers=headers)
 
     now = time.time()
+
+    with mjpeg_lock:
+        active_b = mjpeg_broadcasters.get(cam_id)
+    if active_b and active_b.frame is not None and (now - active_b.frame_ts) < 5.0:
+        return make_snapshot_response(active_b.frame)
+
     cached = snapshot_cache.get(cam_id)
     if cached and (now - cached[0] < 12):
         return make_snapshot_response(cached[1])
@@ -617,6 +726,8 @@ def get_camera_snapshot(cam_id):
             "-y",
             "-rtsp_transport", "tcp",
             "-timeout", "3000000",
+            "-analyzeduration", "1000000",
+            "-probesize", "500000",
             "-i", rtsp_url,
             "-vframes", "1",
             "-q:v", "4",
@@ -713,7 +824,7 @@ def _stop_hls_session(cam_id):
     return True
 
 def _hls_reaper_loop():
-    """Periodically terminates idle or dead HLS FFmpeg processes."""
+    """Periodically terminates idle or dead HLS and MJPEG FFmpeg processes."""
     while True:
         time.sleep(15)
         now = time.time()
@@ -726,6 +837,15 @@ def _hls_reaper_loop():
             for cam_id in stale_ids:
                 logger.info(f"Reaping idle/dead HLS session for camera {cam_id}")
                 _stop_hls_session(cam_id)
+
+        to_stop = []
+        with mjpeg_lock:
+            for cam_id, b in list(mjpeg_broadcasters.items()):
+                if not b.running or (b.subscribers <= 0 and (now - b.last_sub_ts) > 12):
+                    to_stop.append(mjpeg_broadcasters.pop(cam_id))
+        for b in to_stop:
+            logger.info(f"Reaping idle/dead MJPEG broadcaster for camera {b.cam_id}")
+            b.stop()
 
 def get_or_start_hls_stream(cam_id, rtsp_url):
     with hls_lock:
@@ -1393,9 +1513,16 @@ def start_web_server(manager_instance, port=5000):
     if not _hls_reaper_started:
         _hls_reaper_started = True
         threading.Thread(target=_hls_reaper_loop, daemon=True).start()
-    
+
+    psutil.cpu_percent(interval=None)
+
     log = logging.getLogger('werkzeug')
     log.setLevel(logging.ERROR)
-    
-    logger.info(f"Starting Web Dashboard on port {port} (HTTP)")
-    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+    try:
+        from waitress import serve
+        logger.info(f"Starting Web Dashboard on port {port} (Waitress WSGI, 16 threads)")
+        serve(app, host="0.0.0.0", port=port, threads=16, channel_timeout=120)
+    except ImportError:
+        logger.info(f"Starting Web Dashboard on port {port} (HTTP threaded fallback)")
+        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False, threaded=True)

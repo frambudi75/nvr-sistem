@@ -1837,7 +1837,10 @@
                 <!-- Sub-Stream RTSP URL -->
                 <div class="form-group">
                     <label>Sub-Stream RTSP URL (Optional - untuk Matrix View cepat)</label>
-                    <input type="text" id="camSubUrl" placeholder="e.g. rtsp://user:pass@ip:554/Streaming/Channels/102">
+                    <div style="display: flex; gap: 0.5rem; align-items: center;">
+                        <input type="text" id="camSubUrl" placeholder="e.g. rtsp://user:pass@ip:554/Streaming/Channels/102" style="flex: 1;">
+                        <button type="button" class="secondary" onclick="autoFillSubstreamUrl()" style="white-space: nowrap;">Auto-Fill</button>
+                    </div>
                 </div>
 
                 <!-- AI Human Detection Toggle -->
@@ -2041,8 +2044,6 @@
             updateGroupFilterBar();
 
             const grid = document.getElementById('cameraGrid');
-            grid.innerHTML = '';
-            
             const allCams = currentConfig.cameras || [];
             const query = (cameraSearchFilter || '').trim().toLowerCase();
             const filteredCams = allCams.filter(cam => {
@@ -2064,28 +2065,55 @@
             });
 
             if (filteredCams.length === 0) {
-                grid.innerHTML = '<p style="color: var(--text-muted)">Tidak ada kamera dengan filter ini.</p>';
+                if (lastCameraGridSignature !== 'empty') {
+                    grid.innerHTML = '<p style="color: var(--text-muted)">Tidak ada kamera dengan filter ini.</p>';
+                    lastCameraGridSignature = 'empty';
+                }
                 updateCleanupCameraDropdown();
                 return;
             }
 
+            const getCameraBadgeState = (cam, status) => {
+                if (!cam.enabled) return { badgeClass: 'cam-badge-disabled', badgeLabel: 'OFF' };
+                if (status.recording) return { badgeClass: 'cam-badge-recording', badgeLabel: '● REC' };
+                if (status.fail_count && status.fail_count > 0) {
+                    return { badgeClass: 'cam-badge-warning', badgeLabel: `⚠️ NO SIGNAL (${status.fail_count})` };
+                }
+                return { badgeClass: 'cam-badge-stopped', badgeLabel: '● STOPPED' };
+            };
+
+            const gridSignature = JSON.stringify(filteredCams.map(c => ({
+                id: c.id,
+                name: c.name || '',
+                brand: c.brand || '',
+                group: c.group || '',
+                enabled: c.enabled !== false,
+                ai_detection: c.ai_detection !== false,
+                has_sub: !!c.substream_url,
+                max_quota_gb: c.max_quota_gb || 0,
+                rtsp_url: c.rtsp_url || ''
+            })));
+
+            if (gridSignature === lastCameraGridSignature) {
+                filteredCams.forEach(cam => {
+                    const status = currentStatus.find(s => s.id === cam.id) || {};
+                    const { badgeClass, badgeLabel } = getCameraBadgeState(cam, status);
+                    const badgeEl = document.getElementById(`badge_${cam.id}`);
+                    if (badgeEl) {
+                        badgeEl.className = `cam-badge ${badgeClass}`;
+                        badgeEl.textContent = badgeLabel;
+                    }
+                });
+                updateCleanupCameraDropdown();
+                return;
+            }
+
+            lastCameraGridSignature = gridSignature;
+            grid.innerHTML = '';
+
             filteredCams.forEach(cam => {
                 const status = currentStatus.find(s => s.id === cam.id) || {};
-                let badgeClass = 'cam-badge-disabled';
-                let badgeLabel = 'OFF';
-                
-                if (cam.enabled) {
-                    if (status.recording) {
-                        badgeClass = 'cam-badge-recording';
-                        badgeLabel = '● REC';
-                    } else if (status.fail_count && status.fail_count > 0) {
-                        badgeClass = 'cam-badge-warning';
-                        badgeLabel = `⚠️ NO SIGNAL (${status.fail_count})`;
-                    } else {
-                        badgeClass = 'cam-badge-stopped';
-                        badgeLabel = '● STOPPED';
-                    }
-                }
+                const { badgeClass, badgeLabel } = getCameraBadgeState(cam, status);
 
                 let brandTag = cam.brand ? cam.brand.toUpperCase() : 'RTSP';
                 let locationBadge = cam.group ? `<span class="cam-meta-tag" style="color:#38bdf8; border-color: rgba(2,132,199,0.3);">📍 ${cam.group}</span>` : '';
@@ -2118,7 +2146,7 @@
                         <div class="flex-between">
                             <h3 style="margin: 0; font-size: 1.05rem; font-weight: 600; color: #ffffff;">${cam.name}</h3>
                             <div style="display: flex; align-items: center; gap: 0.5rem;">
-                                <span class="cam-badge ${badgeClass}">${badgeLabel}</span>
+                                <span id="badge_${cam.id}" class="cam-badge ${badgeClass}">${badgeLabel}</span>
                                 ${userRole === 'admin' ? `
                                 <label class="switch-toggle" title="Nyalakan / Matikan Kamera">
                                     <input type="checkbox" ${cam.enabled !== false ? 'checked' : ''} onchange="toggleCameraActive('${cam.id}', this)">
@@ -2316,6 +2344,7 @@
             document.getElementById('viewerModal').classList.remove('active');
             
             stopLiveStream();
+            stopMotionDetection();
             
             const vid = document.getElementById('playbackVideo');
             if (vid && vid.resetZoom) vid.resetZoom();
@@ -3043,6 +3072,28 @@
             return null;
         }
 
+        function autoFillSubstreamUrl() {
+            const brand = document.getElementById('camBrand').value;
+            if (brand === 'custom') {
+                alert("Untuk brand Custom URL, silakan masukkan URL Sub-Stream secara manual.");
+                return;
+            }
+            const ip = document.getElementById('camIp').value.trim();
+            const user = document.getElementById('camUser').value.trim();
+            const pass = document.getElementById('camPass').value;
+            const port = document.getElementById('camPort').value.trim() || "554";
+            if (!ip || !user || !pass) {
+                alert("Isi IP Address, Username, dan Password terlebih dahulu.");
+                return;
+            }
+            const auth = `${user}:${encodeURIComponent(pass)}`;
+            let subUrl = '';
+            if (brand === 'hikvision') subUrl = `rtsp://${auth}@${ip}:${port}/Streaming/Channels/102`;
+            else if (brand === 'dahua') subUrl = `rtsp://${auth}@${ip}:${port}/cam/realmonitor?channel=1&subtype=1`;
+            else if (brand === 'tapo' || brand === 'generic') subUrl = `rtsp://${auth}@${ip}:${port}/stream2`;
+            document.getElementById('camSubUrl').value = subUrl;
+        }
+
         async function testCameraConnection() {
             const rtsp_url = buildRtspUrl();
             if (!rtsp_url) {
@@ -3662,6 +3713,27 @@
 
         // Client-side real-time motion & simulated object detection logic
         let prevFrame = null;
+        let motionDetectInterval = null;
+
+        function startMotionDetection() {
+            if (!motionDetectInterval) {
+                motionDetectInterval = setInterval(detectMotion, 200);
+            }
+        }
+
+        function stopMotionDetection() {
+            if (motionDetectInterval) {
+                clearInterval(motionDetectInterval);
+                motionDetectInterval = null;
+            }
+            prevFrame = null;
+            const canvas = document.getElementById('motionCanvas');
+            if (canvas) {
+                const ctx = canvas.getContext('2d');
+                if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+            }
+        }
+
         function detectMotion() {
             const img = document.getElementById('liveStreamImg');
             const canvas = document.getElementById('motionCanvas');
@@ -3973,6 +4045,7 @@
         let selectedCameraGroup = 'all';
         let selectedStatusFilter = 'all';
         let cameraSearchFilter = '';
+        let lastCameraGridSignature = null;
 
         function filterCameraSearch(query) {
             cameraSearchFilter = query;
@@ -4086,6 +4159,7 @@
                 video.style.display = 'none';
                 img.style.display = 'block';
                 img.src = `/api/stream/${camId}?t=${new Date().getTime()}`;
+                startMotionDetection();
             }
         }
 
@@ -4131,6 +4205,7 @@
         }
 
         function stopLiveStream() {
+            stopMotionDetection();
             stopLiveAudio();
             const img = document.getElementById('liveStreamImg');
             const video = document.getElementById('liveHlsVideo');
@@ -4473,7 +4548,6 @@
         fetchData();
         startThumbAutoRefresh();
         setInterval(fetchData, 5000);
-        setInterval(detectMotion, 150);
     </script>
 </body>
 </html>
