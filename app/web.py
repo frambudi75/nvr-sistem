@@ -1,21 +1,61 @@
 from flask import Flask, render_template, request, jsonify, Response, send_from_directory, session, redirect, url_for
 from functools import wraps
 from datetime import datetime
+import hmac
+import json
 import logging
+import re
+import secrets
 import subprocess
 import os
 import time
 import threading
 import glob
 import shutil
+import uuid
 import psutil
 
 logger = logging.getLogger("NVR-Web")
 
 app = Flask(__name__)
-app.secret_key = 'nvr-secret-key-change-in-prod'
+app.secret_key = os.environ.get('NVR_SECRET_KEY') or secrets.token_hex(32)
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 nvr_manager = None
+
+_login_attempts = {}
+_login_lock = threading.Lock()
+_LOGIN_MAX_ATTEMPTS = 5
+_LOGIN_WINDOW_SECS = 300
+
+def _mask_rtsp_url(url):
+    if not url or not isinstance(url, str):
+        return url
+    return re.sub(r'(rtsp://)[^@]+@', r'\1***@', url)
+
+def _sanitize_config_for_viewer(cfg):
+    sanitized_cams = []
+    for cam in cfg.get("cameras", []):
+        sanitized_cams.append({
+            "id": cam.get("id"),
+            "name": cam.get("name"),
+            "brand": cam.get("brand"),
+            "enabled": cam.get("enabled", True),
+            "group": cam.get("group", ""),
+            "ai_detection": cam.get("ai_detection", True),
+            "max_quota_gb": cam.get("max_quota_gb", 0),
+            "schedule": cam.get("schedule", {}),
+            "rtsp_url": _mask_rtsp_url(cam.get("rtsp_url", "")),
+            "substream_url": _mask_rtsp_url(cam.get("substream_url", "")) if cam.get("substream_url") else ""
+        })
+    return {
+        "storage_path": cfg.get("storage_path", "/recordings"),
+        "segment_time": cfg.get("segment_time", 900),
+        "retention_days": cfg.get("retention_days", 7),
+        "floorplan_pins": cfg.get("floorplan_pins", []),
+        "cameras": sanitized_cams
+    }
 
 def login_required(f):
     @wraps(f)
@@ -40,29 +80,47 @@ def admin_required(f):
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        username = request.form.get("username")
-        password = request.form.get("password")
+        client_ip = request.remote_addr or "unknown"
+        now = time.time()
+
+        with _login_lock:
+            attempts = [ts for ts in _login_attempts.get(client_ip, []) if now - ts < _LOGIN_WINDOW_SECS]
+            if attempts:
+                _login_attempts[client_ip] = attempts
+            else:
+                _login_attempts.pop(client_ip, None)
+            if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
+                return render_template("login.html", error="Terlalu banyak percobaan login gagal. Coba lagi dalam 5 menit."), 429
+
+        username = request.form.get("username") or ""
+        password = request.form.get("password") or ""
         
         # Read credentials from config auth block or fallback
         auth_config = nvr_manager.config.get("auth", {})
         
         # Check Admin
-        admin_user = auth_config.get("admin_user", nvr_manager.config.get("admin_user", "admin"))
-        admin_pass = auth_config.get("admin_pass", nvr_manager.config.get("admin_pass", "admin"))
+        admin_user = str(auth_config.get("admin_user", nvr_manager.config.get("admin_user", "admin")))
+        admin_pass = str(auth_config.get("admin_pass", nvr_manager.config.get("admin_pass", "admin")))
         
         # Check Viewer
-        viewer_user = auth_config.get("viewer_user", "viewer")
-        viewer_pass = auth_config.get("viewer_pass", "viewer")
+        viewer_user = str(auth_config.get("viewer_user", "viewer"))
+        viewer_pass = str(auth_config.get("viewer_pass", "viewer"))
         
-        if username == admin_user and password == admin_pass:
+        if hmac.compare_digest(username, admin_user) and hmac.compare_digest(password, admin_pass):
+            with _login_lock:
+                _login_attempts.pop(client_ip, None)
             session['logged_in'] = True
             session['role'] = 'admin'
             return redirect(url_for('index'))
-        elif username == viewer_user and password == viewer_pass:
+        elif hmac.compare_digest(username, viewer_user) and hmac.compare_digest(password, viewer_pass):
+            with _login_lock:
+                _login_attempts.pop(client_ip, None)
             session['logged_in'] = True
             session['role'] = 'viewer'
             return redirect(url_for('index'))
         else:
+            with _login_lock:
+                _login_attempts.setdefault(client_ip, []).append(now)
             return render_template("login.html", error="Invalid credentials")
             
     return render_template("login.html")
@@ -97,6 +155,8 @@ def index():
 @app.route("/api/config", methods=["GET"])
 @login_required
 def get_config():
+    if session.get("role") != "admin":
+        return jsonify(_sanitize_config_for_viewer(nvr_manager.config))
     return jsonify(nvr_manager.config)
 
 @app.route("/api/config", methods=["POST"])
@@ -104,6 +164,10 @@ def get_config():
 def update_config():
     try:
         new_config = request.json
+        if not isinstance(new_config, dict):
+            return jsonify({"status": "error", "message": "Invalid configuration payload"}), 400
+        if "secret_key" not in new_config and "secret_key" in nvr_manager.config:
+            new_config["secret_key"] = nvr_manager.config["secret_key"]
         nvr_manager.config = new_config
         
         # Save to file
@@ -115,6 +179,44 @@ def update_config():
             return jsonify({"status": "error", "message": "Failed to save configuration file"}), 500
     except Exception as e:
         logger.error(f"Error updating config: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+@app.route("/api/config/export", methods=["GET"])
+@admin_required
+def export_config():
+    export_data = dict(nvr_manager.config)
+    export_data.pop("secret_key", None)
+    filename = f"nvr_config_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    return Response(
+        json.dumps(export_data, indent=2),
+        mimetype="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
+
+@app.route("/api/config/import", methods=["POST"])
+@admin_required
+def import_config():
+    try:
+        new_config = request.get_json(silent=True)
+        if not isinstance(new_config, dict) or not isinstance(new_config.get("cameras"), list):
+            return jsonify({"status": "error", "message": "Format JSON tidak valid. Field 'cameras' (array) wajib ada."}), 400
+
+        if os.path.exists(nvr_manager.config_path):
+            try:
+                shutil.copy2(nvr_manager.config_path, f"{nvr_manager.config_path}.bak")
+            except Exception as be:
+                logger.warning(f"Could not create config backup: {be}")
+
+        if "secret_key" not in new_config and "secret_key" in nvr_manager.config:
+            new_config["secret_key"] = nvr_manager.config["secret_key"]
+
+        nvr_manager.config = new_config
+        if nvr_manager.save_config():
+            nvr_manager.reload_config()
+            return jsonify({"status": "success", "message": "Konfigurasi berhasil diimpor dan diterapkan."}), 200
+        return jsonify({"status": "error", "message": "Gagal menyimpan konfigurasi baru."}), 500
+    except Exception as e:
+        logger.error(f"Error importing config: {e}")
         return jsonify({"status": "error", "message": str(e)}), 400
 
 @app.route("/api/test_camera", methods=["POST"])
@@ -196,6 +298,13 @@ def toggle_camera(cam_id):
         logger.error(f"Error toggling camera {cam_id}: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
+@app.route("/api/health", methods=["GET"])
+def health_check():
+    if not nvr_manager:
+        return jsonify({"status": "starting", "recording_cameras": 0}), 503
+    active_count = sum(1 for r in nvr_manager.recorders.values() if r.check_health())
+    return jsonify({"status": "ok", "recording_cameras": active_count}), 200
+
 @app.route("/api/sysinfo", methods=["GET"])
 @login_required
 def get_sysinfo():
@@ -263,12 +372,48 @@ def change_password():
             
         nvr_manager.config["admin_user"] = new_user
         nvr_manager.config["admin_pass"] = new_pass
+        auth_block = nvr_manager.config.setdefault("auth", {})
+        auth_block["admin_user"] = new_user
+        auth_block["admin_pass"] = new_pass
         
         if nvr_manager.save_config():
             return jsonify({"status": "success", "message": "Credentials updated"}), 200
         else:
             return jsonify({"status": "error", "message": "Failed to save config"}), 500
     except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+@app.route("/api/notifications/daily_digest/test", methods=["POST"])
+@admin_required
+def test_daily_digest():
+    try:
+        from notifier import _send_telegram, _send_discord
+        msg = nvr_manager.build_daily_digest_message()
+        notif_cfg = nvr_manager.config.get("notifications", {})
+        tg_cfg = notif_cfg.get("telegram", {})
+        dc_cfg = notif_cfg.get("discord", {})
+
+        if not tg_cfg.get("enabled") and not dc_cfg.get("enabled"):
+            return jsonify({"status": "error", "message": "Aktifkan minimal satu kanal notifikasi (Telegram atau Discord) terlebih dahulu."}), 400
+
+        results = {}
+        has_error = False
+        if tg_cfg.get("enabled"):
+            ok, err = _send_telegram(tg_cfg.get("bot_token"), tg_cfg.get("chat_id"), msg)
+            results["telegram"] = {"status": "success"} if ok else {"status": "error", "message": err}
+            if not ok:
+                has_error = True
+        if dc_cfg.get("enabled"):
+            ok, err = _send_discord(dc_cfg.get("webhook_url"), msg)
+            results["discord"] = {"status": "success"} if ok else {"status": "error", "message": err}
+            if not ok:
+                has_error = True
+
+        if has_error:
+            return jsonify({"status": "error", "results": results}), 400
+        return jsonify({"status": "success", "message": "Daily Health Digest berhasil dikirim.", "results": results}), 200
+    except Exception as e:
+        logger.error(f"Error sending test daily digest: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 @app.route("/api/notifications/test", methods=["POST"])
@@ -521,6 +666,43 @@ def stream_camera_audio(cam_id):
 import tempfile
 hls_sessions = {}
 hls_lock = threading.Lock()
+_hls_reaper_started = False
+
+def _stop_hls_session(cam_id):
+    """Stops an active HLS FFmpeg process and cleans up its directory. Caller must hold hls_lock."""
+    session_data = hls_sessions.pop(cam_id, None)
+    if not session_data:
+        return False
+    proc = session_data.get("process")
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+    hls_dir = session_data.get("dir")
+    if hls_dir and os.path.exists(hls_dir):
+        shutil.rmtree(hls_dir, ignore_errors=True)
+    return True
+
+def _hls_reaper_loop():
+    """Periodically terminates idle or dead HLS FFmpeg processes."""
+    while True:
+        time.sleep(15)
+        now = time.time()
+        with hls_lock:
+            stale_ids = []
+            for cam_id, sess in list(hls_sessions.items()):
+                proc = sess.get("process")
+                if proc is None or proc.poll() is not None or (now - sess.get("last_active", 0) > 45):
+                    stale_ids.append(cam_id)
+            for cam_id in stale_ids:
+                logger.info(f"Reaping idle/dead HLS session for camera {cam_id}")
+                _stop_hls_session(cam_id)
 
 def get_or_start_hls_stream(cam_id, rtsp_url):
     with hls_lock:
@@ -541,6 +723,7 @@ def get_or_start_hls_stream(cam_id, rtsp_url):
         cmd = [
             "ffmpeg", "-y",
             "-rtsp_transport", "tcp",
+            "-timeout", "5000000",
             "-i", rtsp_url,
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "64k",
@@ -558,6 +741,13 @@ def get_or_start_hls_stream(cam_id, rtsp_url):
             "dir": hls_dir
         }
         return hls_dir
+
+@app.route("/api/hls/<cam_id>/stop", methods=["POST"])
+@login_required
+def stop_hls_stream_route(cam_id):
+    with hls_lock:
+        _stop_hls_session(cam_id)
+    return jsonify({"status": "stopped"}), 200
 
 @app.route("/api/hls/<cam_id>/index.m3u8")
 @login_required
@@ -1017,9 +1207,11 @@ def export_clip():
         if not os.path.exists(cam_dir):
             return jsonify({"status": "error", "message": "Camera recordings directory not found"}), 404
             
-        files = glob.glob(os.path.join(cam_dir, "*.mp4"))
-        selected_file = None
-        offset = 0
+        files = list(set(
+            glob.glob(os.path.join(cam_dir, "*.mp4")) +
+            glob.glob(os.path.join(cam_dir, date, "*.mp4"))
+        ))
+        overlapping = []
         
         for f in files:
             basename = os.path.basename(f)
@@ -1031,15 +1223,16 @@ def export_clip():
                 file_start_secs = time_parts[0] * 3600 + time_parts[1] * 60 + time_parts[2]
                 file_end_secs = file_start_secs + nvr_manager.segment_time
                 
-                if file_start_secs <= start_secs <= file_end_secs:
-                    selected_file = f
-                    offset = start_secs - file_start_secs
-                    break
-            except:
+                if file_start_secs < end_secs and file_end_secs > start_secs:
+                    overlapping.append((file_start_secs, f))
+            except Exception:
                 continue
                 
-        if not selected_file:
-            return jsonify({"status": "error", "message": "No recording file covers the start time on this date"}), 404
+        if not overlapping:
+            return jsonify({"status": "error", "message": "No recording file covers the requested time range on this date"}), 404
+
+        overlapping.sort(key=lambda item: item[0])
+        offset = max(0, start_secs - overlapping[0][0])
             
         temp_dir = tempfile.gettempdir()
         now = time.time()
@@ -1054,35 +1247,75 @@ def export_clip():
         safe_end = end_time.replace(':', '-')
         output_filename = f"clip_{cam_id}_{date}_{safe_start}_{safe_end}.mp4"
         temp_output_path = os.path.join(temp_dir, output_filename)
-        
-        if time_lapse:
-            command = [
-                "ffmpeg", "-y",
-                "-ss", str(offset),
-                "-t", str(duration),
-                "-i", selected_file,
-                "-filter:v", "setpts=0.05*PTS",
-                "-an",
-                "-loglevel", "error",
-                temp_output_path
-            ]
-        else:
-            command = [
-                "ffmpeg", "-y",
-                "-ss", str(offset),
-                "-t", str(duration),
-                "-i", selected_file,
-                "-c", "copy",
-                "-map", "0",
-                "-loglevel", "error",
-                temp_output_path
-            ]
-        
-        logger.info(f"Exporting clip: {command}")
-        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if process.returncode != 0:
-            err_msg = process.stderr.decode('utf-8').strip()
-            return jsonify({"status": "error", "message": f"FFmpeg cutting failed: {err_msg}"}), 500
+        concat_list_path = None
+
+        try:
+            if len(overlapping) == 1:
+                selected_file = overlapping[0][1]
+                if time_lapse:
+                    command = [
+                        "ffmpeg", "-y",
+                        "-ss", str(offset),
+                        "-t", str(duration),
+                        "-i", selected_file,
+                        "-filter:v", "setpts=0.05*PTS",
+                        "-an",
+                        "-loglevel", "error",
+                        temp_output_path
+                    ]
+                else:
+                    command = [
+                        "ffmpeg", "-y",
+                        "-ss", str(offset),
+                        "-t", str(duration),
+                        "-i", selected_file,
+                        "-c", "copy",
+                        "-map", "0",
+                        "-loglevel", "error",
+                        temp_output_path
+                    ]
+            else:
+                concat_list_path = os.path.join(temp_dir, f"concat_{uuid.uuid4().hex}.txt")
+                with open(concat_list_path, "w", encoding="utf-8") as cf:
+                    for _, seg_path in overlapping:
+                        escaped = os.path.abspath(seg_path).replace("'", "'\\''")
+                        cf.write(f"file '{escaped}'\n")
+                if time_lapse:
+                    command = [
+                        "ffmpeg", "-y",
+                        "-f", "concat", "-safe", "0",
+                        "-i", concat_list_path,
+                        "-ss", str(offset),
+                        "-t", str(duration),
+                        "-filter:v", "setpts=0.05*PTS",
+                        "-an",
+                        "-loglevel", "error",
+                        temp_output_path
+                    ]
+                else:
+                    command = [
+                        "ffmpeg", "-y",
+                        "-f", "concat", "-safe", "0",
+                        "-i", concat_list_path,
+                        "-ss", str(offset),
+                        "-t", str(duration),
+                        "-c", "copy",
+                        "-avoid_negative_ts", "make_zero",
+                        "-loglevel", "error",
+                        temp_output_path
+                    ]
+
+            logger.info(f"Exporting clip ({len(overlapping)} segment(s)): {command}")
+            process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if process.returncode != 0:
+                err_msg = process.stderr.decode('utf-8').strip()
+                return jsonify({"status": "error", "message": f"FFmpeg cutting failed: {err_msg}"}), 500
+        finally:
+            if concat_list_path and os.path.exists(concat_list_path):
+                try:
+                    os.remove(concat_list_path)
+                except Exception:
+                    pass
             
         if not os.path.exists(temp_output_path) or os.path.getsize(temp_output_path) == 0:
             return jsonify({"status": "error", "message": "Output clip is empty or was not created"}), 500
@@ -1124,8 +1357,19 @@ def check_and_generate_ssl_certs(cert_path, key_path):
         return False
 
 def start_web_server(manager_instance, port=5000):
-    global nvr_manager
+    global nvr_manager, _hls_reaper_started
     nvr_manager = manager_instance
+
+    secret_key = os.environ.get("NVR_SECRET_KEY") or nvr_manager.config.get("secret_key")
+    if not secret_key:
+        secret_key = secrets.token_hex(32)
+        nvr_manager.config["secret_key"] = secret_key
+        nvr_manager.save_config()
+    app.secret_key = secret_key
+
+    if not _hls_reaper_started:
+        _hls_reaper_started = True
+        threading.Thread(target=_hls_reaper_loop, daemon=True).start()
     
     log = logging.getLogger('werkzeug')
     log.setLevel(logging.ERROR)

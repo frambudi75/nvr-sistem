@@ -23,8 +23,9 @@ class Cleaner:
 
         # Walk through all directories inside storage_path (bottom-up to allow directory deletion)
         for root, dirs, files in os.walk(self.storage_path, topdown=False):
+            is_alerts_dir = (os.path.basename(root) == "alerts")
             for file in files:
-                if not file.endswith(".mp4"):
+                if not (file.endswith(".mp4") or (is_alerts_dir and file.endswith(".jpg"))):
                     continue
 
                 file_path = os.path.join(root, file)
@@ -38,7 +39,7 @@ class Cleaner:
                     if size == 0 and age_seconds > 300:
                         os.remove(file_path)
                         deleted_count += 1
-                        logger.info(f"Purged 0-byte corrupt recording: {file_path}")
+                        logger.info(f"Purged 0-byte corrupt file: {file_path}")
                         continue
 
                     if age_seconds > self.retention_seconds:
@@ -49,8 +50,8 @@ class Cleaner:
                 except Exception as e:
                     logger.error(f"Error checking/deleting file {file_path}: {e}")
                     
-            # Remove empty directories after file cleanup
-            if not os.listdir(root):
+            # Remove empty subdirectories after file cleanup (never remove storage_path root)
+            if os.path.abspath(root) != os.path.abspath(self.storage_path) and not os.listdir(root):
                 try:
                     os.rmdir(root)
                     logger.debug(f"Removed empty directory: {root}")

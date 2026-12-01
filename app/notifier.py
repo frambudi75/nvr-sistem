@@ -1,5 +1,7 @@
 import json
 import logging
+import os
+import requests
 import urllib.request
 import urllib.parse
 import threading
@@ -24,6 +26,31 @@ def _send_telegram(token, chat_id, message):
             return True, "Sent"
     except Exception as e:
         logger.error(f"Failed to send Telegram notification: {e}")
+        return False, str(e)
+
+def send_photo_telegram(token, chat_id, filepath, caption=""):
+    """Sends a photo snapshot with optional HTML caption to a Telegram chat."""
+    if not token or not chat_id:
+        return False, "Token or Chat ID missing"
+    if not filepath or not os.path.exists(filepath):
+        return False, "Photo file not found"
+
+    url = f"https://api.telegram.org/bot{token}/sendPhoto"
+    try:
+        with open(filepath, "rb") as f:
+            resp = requests.post(
+                url,
+                data={"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"},
+                files={"photo": f},
+                timeout=10
+            )
+        if resp.ok:
+            logger.debug("Telegram photo alert sent.")
+            return True, "Sent"
+        logger.error(f"Telegram sendPhoto error HTTP {resp.status_code}: {resp.text}")
+        return False, f"HTTP {resp.status_code}"
+    except Exception as e:
+        logger.error(f"Failed to send Telegram photo: {e}")
         return False, str(e)
 
 from datetime import datetime
@@ -51,15 +78,18 @@ def format_discord_embed(message):
     elif "Test" in message or "uji coba" in message:
         title = "🔔 [NVR Test] Test Connection"
         color = 49151 # Light Blue
+    elif "Daily Digest" in message or "Laporan Harian" in message:
+        title = "📊 [NVR Daily Digest] Ringkasan Kesehatan Sistem"
+        color = 3447003
         
     # Strip emojis/headers that are redundant with the embed title
-    for prefix in ["⚠️ ", "✅ ", "🚨 ", "🔔 ", "ℹ️ "]:
+    for prefix in ["⚠️ ", "✅ ", "🚨 ", "🔔 ", "ℹ️ ", "📊 "]:
         if clean_msg.startswith(prefix):
             clean_msg = clean_msg[len(prefix):]
             
     headers_to_strip = [
-        "**[NVR Alert]** ", "**[NVR Storage Warning]** ", "**[NVR Test]** ",
-        "<b>[NVR Alert]</b> ", "<b>[NVR Storage Warning]</b> ", "<b>[NVR Test]</b> "
+        "**[NVR Alert]** ", "**[NVR Storage Warning]** ", "**[NVR Test]** ", "**[NVR Daily Digest]** ",
+        "<b>[NVR Alert]</b> ", "<b>[NVR Storage Warning]</b> ", "<b>[NVR Test]</b> ", "<b>[NVR Daily Digest]</b> "
     ]
     for header in headers_to_strip:
         if clean_msg.startswith(header):

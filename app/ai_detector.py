@@ -5,6 +5,7 @@ import os
 import logging
 import requests
 from datetime import datetime
+from notifier import send_photo_telegram
 
 logger = logging.getLogger("NVR-AI")
 
@@ -13,7 +14,7 @@ class AIDetector:
         self.camera_config = camera_config
         self.camera_id = camera_config.get('id')
         self.camera_name = camera_config.get('name')
-        self.rtsp_url = camera_config.get('rtsp_url')
+        self.rtsp_url = camera_config.get('substream_url') or camera_config.get('rtsp_url')
         self.storage_path = storage_path
         self.nvr_manager = nvr_manager
         
@@ -123,10 +124,30 @@ class AIDetector:
         filepath = os.path.join(self.alerts_dir, filename)
         cv2.imwrite(filepath, original_frame)
         
-        # Send Discord webhook if enabled
-        dc_config = self.nvr_manager.config.get("notifications", {}).get("discord", {})
+        notif_cfg = self.nvr_manager.config.get("notifications", {})
+
+        # Send Discord webhook asynchronously if enabled
+        dc_config = notif_cfg.get("discord", {})
         if dc_config.get("enabled"):
-            self._send_discord_webhook_with_image(dc_config.get("webhook_url"), filepath, timestamp)
+            webhook_url = dc_config.get("webhook_url")
+            threading.Thread(
+                target=self._send_discord_webhook_with_image,
+                args=(webhook_url, filepath, timestamp),
+                daemon=True
+            ).start()
+
+        # Send Telegram photo asynchronously if enabled
+        tg_config = notif_cfg.get("telegram", {})
+        if tg_config.get("enabled"):
+            token = tg_config.get("bot_token")
+            chat_id = tg_config.get("chat_id")
+            if token and chat_id:
+                caption = f"🚨 <b>[AI Alert]</b> Manusia terdeteksi di kamera <b>{self.camera_name}</b> pada {timestamp}."
+                threading.Thread(
+                    target=send_photo_telegram,
+                    args=(token, chat_id, filepath, caption),
+                    daemon=True
+                ).start()
 
     def _send_discord_webhook_with_image(self, webhook_url, filepath, timestamp):
         if not webhook_url:

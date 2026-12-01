@@ -1,6 +1,8 @@
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+import shutil
 import sys
 import time
 import threading
@@ -23,7 +25,7 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler(log_file_path)
+        RotatingFileHandler(log_file_path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
     ]
 )
 logger = logging.getLogger("NVR-Main")
@@ -212,6 +214,57 @@ class NVRManager:
                     logger.info(msg)
                     send_notification(self.config, msg)
 
+    def build_daily_digest_message(self):
+        cameras = self.config.get("cameras", [])
+        enabled_cams = [c for c in cameras if c.get("enabled", True)]
+        online_count = 0
+        offline_names = []
+
+        for cam in enabled_cams:
+            cid = cam.get("id")
+            cname = cam.get("name", cid)
+            rec = self.recorders.get(cid)
+            if rec and rec.check_health():
+                online_count += 1
+            elif self.is_within_schedule(cid):
+                offline_names.append(cname)
+
+        try:
+            total, used, free = shutil.disk_usage(self.storage_path)
+            total_gb = round(total / (1024 ** 3), 2)
+            used_gb = round(used / (1024 ** 3), 2)
+            free_gb = round(free / (1024 ** 3), 2)
+            percent_used = round((used / total) * 100, 1) if total > 0 else 0
+        except Exception:
+            total_gb = used_gb = free_gb = percent_used = 0
+
+        est_days = max(1, round(free_gb / (max(1, online_count) * 22))) if free_gb > 0 else 0
+
+        cutoff = time.time() - 86400
+        ai_alerts_24h = 0
+        if os.path.exists(self.storage_path):
+            for cam in cameras:
+                alerts_dir = os.path.join(self.storage_path, cam.get("id", ""), "alerts")
+                if os.path.isdir(alerts_dir):
+                    try:
+                        for fname in os.listdir(alerts_dir):
+                            if fname.endswith(".jpg"):
+                                fpath = os.path.join(alerts_dir, fname)
+                                if os.path.getmtime(fpath) >= cutoff:
+                                    ai_alerts_24h += 1
+                    except Exception:
+                        pass
+
+        offline_text = ", ".join(offline_names) if offline_names else "Tidak ada (semua normal)"
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        return (
+            f"📊 <b>[NVR Daily Digest]</b> Laporan Kesehatan Sistem ({now_str})\n"
+            f"• Kamera Aktif: <b>{online_count}/{len(enabled_cams)}</b> online\n"
+            f"• Kamera Offline: {offline_text}\n"
+            f"• Storage: <b>{used_gb} GB / {total_gb} GB</b> ({percent_used}%) | Sisa: <b>{free_gb} GB</b> (~{est_days} hari)\n"
+            f"• Deteksi AI (24 jam terakhir): <b>{ai_alerts_24h}</b> snapshot"
+        )
+
 
 def cleanup_worker(nvr_manager, interval=600):
     while True:
@@ -327,6 +380,26 @@ def backup_worker(nvr_manager, interval=3600):
         time.sleep(interval)
 
 
+def daily_digest_worker(nvr_manager, interval=60):
+    """Sends a daily system health summary once per day at the configured HH:MM."""
+    last_sent_date = None
+    while True:
+        try:
+            digest_cfg = nvr_manager.config.get("daily_digest", {})
+            if digest_cfg.get("enabled", False):
+                target_time = digest_cfg.get("time", "08:00")
+                now = datetime.now()
+                today_str = now.strftime("%Y-%m-%d")
+                if now.strftime("%H:%M") == target_time and last_sent_date != today_str:
+                    msg = nvr_manager.build_daily_digest_message()
+                    send_notification(nvr_manager.config, msg)
+                    last_sent_date = today_str
+                    logger.info("Sent daily health digest notification.")
+        except Exception as e:
+            logger.error(f"Error in daily digest worker: {e}")
+        time.sleep(interval)
+
+
 def main():
     logger.info("Starting NVR Engine...")
     
@@ -343,6 +416,10 @@ def main():
     # Start backup thread (runs every 1 hour / 3600s)
     backup_thread = threading.Thread(target=backup_worker, args=(nvr, 3600), daemon=True)
     backup_thread.start()
+
+    # Start daily health digest thread (checks every 60s)
+    digest_thread = threading.Thread(target=daily_digest_worker, args=(nvr, 60), daemon=True)
+    digest_thread.start()
 
     # Start Web Server in a daemon thread
     web_thread = threading.Thread(target=start_web_server, args=(nvr, 5000), daemon=True)

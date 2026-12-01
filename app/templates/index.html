@@ -1265,9 +1265,22 @@
                     <input type="number" id="smartMinFree" placeholder="5" value="5">
                 </div>
 
-                <div class="actions" style="justify-content: flex-start; margin-top: 1.5rem; gap: 1rem;">
+                <h3 style="font-size: 1rem; color: var(--primary); margin-top: 1.5rem; margin-bottom: 0.5rem;">Daily Health Digest</h3>
+                <div class="grid-2" style="align-items: center;">
+                    <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0;">
+                        <input type="checkbox" id="digestEnabled" style="width: auto;">
+                        <label style="margin: 0; cursor: pointer;" for="digestEnabled">Enable Daily Health Digest</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label>Scheduled Send Time</label>
+                        <input type="time" id="digestTime" value="08:00">
+                    </div>
+                </div>
+
+                <div class="actions" style="justify-content: flex-start; margin-top: 1.5rem; gap: 1rem; flex-wrap: wrap;">
                     <button onclick="saveNotificationSettings()">Save Settings</button>
                     <button class="secondary" onclick="triggerTestNotification()" id="btnTestNotif">Test Notifications</button>
+                    <button class="secondary" onclick="triggerTestDailyDigest()" id="btnTestDigest">Send Digest Now</button>
                     <button class="secondary" onclick="runAutoCleanupNow()" id="btnAutoCleanup" style="border-color: var(--primary); color: var(--primary);">⚡ Run Auto-Cleanup Now</button>
                 </div>
             </div>
@@ -1363,6 +1376,19 @@
                     <button class="secondary" onclick="triggerManualBackup()" id="btnRunBackup">⚡ Trigger Backup Now</button>
                 </div>
             </div>
+
+            {% if role == 'admin' %}
+            <!-- Configuration Backup & Restore Card -->
+            <div class="card">
+                <h2 style="margin-top: 0; font-size: 1.2rem;">Configuration Backup &amp; Restore</h2>
+                <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.2rem;">Unduh salinan config.json saat ini atau pulihkan daftar kamera, jadwal, dan denah dari file JSON cadangan.</p>
+                <div class="actions" style="justify-content: flex-start; margin-top: 1.25rem; gap: 0.75rem; flex-wrap: wrap;">
+                    <button class="secondary" onclick="exportConfigBackup()">Export Config JSON</button>
+                    <input type="file" id="configImportFile" accept=".json,application/json" style="display: none;" onchange="importConfigBackup(event)">
+                    <button class="secondary" onclick="document.getElementById('configImportFile').click()">Import Config JSON</button>
+                </div>
+            </div>
+            {% endif %}
         </div>
 
         <!-- PAGE: Floor Plan -->
@@ -1989,6 +2015,7 @@
             const tg = notif.telegram || {};
             const dc = notif.discord || {};
             const smart = currentConfig.smart_cleanup || {};
+            const digest = currentConfig.daily_digest || {};
             const backup = currentConfig.backup || {};
             const bkpTg = backup.telegram || {};
 
@@ -2000,6 +2027,8 @@
             setIfInactive('notifDcWebhook', dc.webhook_url || '');
             
             setIfInactive('smartMinFree', smart.min_free_gb !== undefined ? smart.min_free_gb : 5);
+            setCheckedIfInactive('digestEnabled', !!digest.enabled);
+            setIfInactive('digestTime', digest.time || '08:00');
 
             // Load Backup config fields
             setCheckedIfInactive('backupEnabled', !!backup.enabled);
@@ -2846,9 +2875,32 @@
             currentConfig.notifications.discord.webhook_url = document.getElementById('notifDcWebhook').value;
 
             currentConfig.smart_cleanup.min_free_gb = parseInt(document.getElementById('smartMinFree').value) || 5;
+            currentConfig.daily_digest = {
+                enabled: document.getElementById('digestEnabled').checked,
+                time: document.getElementById('digestTime').value || '08:00'
+            };
 
             await saveConfigToServer();
             alert("Notification and storage settings saved successfully.");
+        }
+
+        async function triggerTestDailyDigest() {
+            const btn = document.getElementById('btnTestDigest');
+            const orig = btn.innerText;
+            btn.innerText = "Sending..."; btn.disabled = true;
+            try {
+                const res = await fetch('/api/notifications/daily_digest/test', { method: 'POST' });
+                const data = await res.json();
+                if (res.ok) {
+                    alert(data.message || "Daily Health Digest berhasil dikirim.");
+                } else {
+                    alert("Gagal mengirim digest: " + (data.message || JSON.stringify(data.results || "Unknown error")));
+                }
+            } catch (e) {
+                alert("Request failed: " + e.message);
+            } finally {
+                btn.innerText = orig; btn.disabled = false;
+            }
         }
 
         async function triggerTestNotification() {
@@ -4082,11 +4134,15 @@
             stopLiveAudio();
             const img = document.getElementById('liveStreamImg');
             const video = document.getElementById('liveHlsVideo');
+            const hadHls = Boolean(currentHls) || currentLiveMode === 'hls';
             
             if (img) img.src = '';
             if (currentHls) {
                 currentHls.destroy();
                 currentHls = null;
+            }
+            if (hadHls && currentViewCamId) {
+                fetch(`/api/hls/${currentViewCamId}/stop`, { method: 'POST' }).catch(() => {});
             }
             if (video) {
                 video.pause();
@@ -4357,6 +4413,44 @@
                 alert("Request error: " + e.message);
             } finally {
                 btn.innerText = orig; btn.disabled = false;
+            }
+        }
+
+        function exportConfigBackup() {
+            window.location.href = '/api/config/export';
+        }
+
+        async function importConfigBackup(event) {
+            const input = event.target;
+            const file = input.files && input.files[0];
+            if (!file) return;
+
+            try {
+                const text = await file.text();
+                const parsed = JSON.parse(text);
+                if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.cameras)) {
+                    alert("File JSON tidak valid: field 'cameras' (array) wajib ada.");
+                    return;
+                }
+                if (!confirm(`Impor konfigurasi dari "${file.name}" (${parsed.cameras.length} kamera)? Konfigurasi saat ini akan ditimpa dan backup otomatis dibuat di server.`)) {
+                    return;
+                }
+                const res = await fetch('/api/config/import', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(parsed)
+                });
+                const data = await res.json();
+                if (res.ok) {
+                    alert(data.message || "Konfigurasi berhasil diimpor.");
+                    fetchData();
+                } else {
+                    alert("Gagal impor konfigurasi: " + (data.message || "Unknown error"));
+                }
+            } catch (e) {
+                alert("Gagal membaca file JSON: " + e.message);
+            } finally {
+                input.value = '';
             }
         }
 
