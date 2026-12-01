@@ -21,6 +21,7 @@ app = Flask(__name__)
 app.secret_key = os.environ.get('NVR_SECRET_KEY') or secrets.token_hex(32)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['TEMPLATES_AUTO_RELOAD'] = True
 
 nvr_manager = None
 
@@ -150,7 +151,9 @@ def serve_static(filename):
 @login_required
 def index():
     user_role = session.get('role', 'viewer')
-    return render_template("index.html", config=nvr_manager.config, role=user_role)
+    resp = app.make_response(render_template("index.html", config=nvr_manager.config, role=user_role))
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
 
 @app.route("/api/config", methods=["GET"])
 @login_required
