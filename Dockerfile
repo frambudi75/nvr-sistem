@@ -1,8 +1,10 @@
 FROM python:3.11-slim
 
+ENV DEBIAN_FRONTEND=noninteractive
+
 # Install ffmpeg and openssl
 RUN apt-get update && \
-    apt-get install -y ffmpeg openssl libglib2.0-0 && \
+    apt-get install -y --no-install-recommends ffmpeg openssl libglib2.0-0 && \
     rm -rf /var/lib/apt/lists/*
 
 # Set working directory
