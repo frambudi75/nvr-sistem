@@ -226,24 +226,47 @@ def test_camera():
     if not rtsp_url:
         return jsonify({"status": "error", "message": "RTSP URL is required"}), 400
     
-    logger.info(f"Testing RTSP connection: {rtsp_url}")
+    logger.info(f"Testing RTSP connection: {_mask_rtsp_url(rtsp_url)}")
     command = [
         "ffprobe",
         "-rtsp_transport", "tcp",
+        "-timeout", "8000000",
+        "-analyzeduration", "1500000",
+        "-probesize", "500000",
         "-v", "error",
-        "-show_format",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=codec_name,width,height",
+        "-of", "json",
         "-i", rtsp_url
     ]
     
     try:
-        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        process = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
         if process.returncode == 0:
-            return jsonify({"status": "success", "message": "Connection successful!"}), 200
+            info_suffix = ""
+            try:
+                probe_data = json.loads(process.stdout.decode("utf-8"))
+                streams = probe_data.get("streams") or []
+                if streams:
+                    s = streams[0]
+                    codec = s.get("codec_name")
+                    width = s.get("width")
+                    height = s.get("height")
+                    parts = []
+                    if codec:
+                        parts.append(str(codec))
+                    if width and height:
+                        parts.append(f"{width}x{height}")
+                    if parts:
+                        info_suffix = f" ({' '.join(parts)})"
+            except Exception:
+                pass
+            return jsonify({"status": "success", "message": f"Connection successful!{info_suffix}"}), 200
         else:
             err_msg = process.stderr.decode('utf-8').strip()
             return jsonify({"status": "error", "message": f"Connection failed: {err_msg}"}), 400
     except subprocess.TimeoutExpired:
-        return jsonify({"status": "error", "message": "Connection timed out (10s)"}), 400
+        return jsonify({"status": "error", "message": "Connection timed out (15s)"}), 400
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
